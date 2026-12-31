@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
 
@@ -17,6 +19,8 @@ namespace MeatCleaverRevert;
 ///   * Standalone: only sts2.dll and the game's bundled 0Harmony.dll are referenced.
 ///   * No localization PCK: the {MaxHp} token in all 17 languages is fed by
 ///     CookRestSiteOption.Description, so restoring the number updates every language.
+///   * The static "Cook" keyword hover tip / Compendium entry (static_hover_tips:
+///     COOK.description) hard-codes the number, so it is rewritten at lookup time too.
 ///   * Stat-mod safe: no prefix returns false and no method body is replaced.
 ///     StatTheRelics / RelicLedger / RelicTracker observe the real Max HP delta (9),
 ///     and TimeMachine's historical CookEffect coexists without being skipped.
@@ -27,7 +31,7 @@ public static class ModEntry
 	public const string ModId = "MeatCleaverRevert";
 	public const int RevertedMaxHp = 9;
 	public const int VanillaMaxHp = 5;
-	private const int LayerCount = 3;
+	private const int LayerCount = 5;
 
 	public static void Initialize()
 	{
@@ -86,9 +90,43 @@ public static class ModEntry
 			Log.Info($"[MeatCleaverRevert] Installed CreatureCmd.GainMaxHp runtime guard for Cook (5 -> {RevertedMaxHp}).", 2);
 		}, active, failed);
 
+		Apply("CookTipText", delegate
+		{
+			MethodInfo? getRawText = typeof(LocTable).GetMethod(
+				"GetRawText",
+				BindingFlags.Instance | BindingFlags.Public,
+				null,
+				new[] { typeof(string) },
+				null)
+				?? throw new MissingMethodException("LocTable.GetRawText(string) was not found");
+
+			harmony.Patch(getRawText,
+				null,
+				new HarmonyMethod(typeof(RevertPatches), nameof(RevertPatches.LocRawTextPostfix)));
+
+			Log.Info($"[MeatCleaverRevert] Patched static_hover_tips:{RevertPatches.CookTipKey}: hard-coded 5 -> {RevertedMaxHp} (relic tooltip + Compendium).", 2);
+		}, active, failed);
+
+		Apply("CookRuntimeCheck", delegate
+		{
+			MethodInfo? onSelect = typeof(CookRestSiteOption).GetMethod(
+				"OnSelect",
+				BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+				null,
+				Type.EmptyTypes,
+				null)
+				?? throw new MissingMethodException("CookRestSiteOption.OnSelect was not found");
+
+			harmony.Patch(onSelect,
+				new HarmonyMethod(typeof(RevertPatches), nameof(RevertPatches.OnSelectPrefix)),
+				new HarmonyMethod(typeof(RevertPatches), nameof(RevertPatches.OnSelectPostfix)));
+
+			Log.Info($"[MeatCleaverRevert] Installed Cook runtime verification (logs the actual Max HP delta once).", 2);
+		}, active, failed);
+
 		if (failed.Count == 0)
 		{
-			Log.Info($"[MeatCleaverRevert] Active: {active.Count}/{LayerCount} protection layers ({string.Join(", ", active)}). Cook = remove 2 cards, gain {RevertedMaxHp} Max HP.", 2);
+			Log.Info($"[MeatCleaverRevert] Active: {active.Count}/{LayerCount} layers ({string.Join(", ", active)}). Cook = remove 2 cards, gain {RevertedMaxHp} Max HP.", 2);
 		}
 		else
 		{

@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
@@ -12,7 +15,7 @@ using MegaCrit.Sts2.Core.Logging;
 namespace MeatCleaverRevert;
 
 /// <summary>
-/// IL-level value replacements plus a stateless runtime guard.
+/// IL-level value replacements, localization fix and a stateless runtime guard.
 ///
 /// Vanilla CookRestSiteOption stores _maxHpGain as a private const int = 5, so the value
 /// is inlined into two call sites:
@@ -23,12 +26,27 @@ namespace MeatCleaverRevert;
 ///   * Harmony prefix/postfix hooks in StatTheRelics, RelicLedger and TimeMachine all run
 ///     as usual and record the true 9 Max HP gained;
 ///   * no localization files are needed and no other mod's patches are skipped.
+///
+/// The "Cook" keyword tooltip (static_hover_tips:COOK.description, shown on the Meat Cleaver
+/// relic, in hover tips and in the Compendium) is a separate hard-coded string that still
+/// says "5" in 15 of the 17 languages, so it is rewritten at lookup time as well.
 /// </summary>
 public static class RevertPatches
 {
+	internal const string CookTipKey = "COOK.description";
+	private const string StaticHoverTipsTable = "static_hover_tips";
+
 	private static bool _descriptionTranspilerVerified;
 	private static bool _cookTranspilerVerified;
 	private static bool _guardVerified;
+	private static bool _tipVerified;
+	private static bool _cookRuntimeVerified;
+
+	private static readonly FieldInfo? TableNameField =
+		typeof(LocTable).GetField("_name", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+	private static readonly PropertyInfo? OwnerProperty =
+		typeof(RestSiteOption).GetProperty("Owner", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
 	/// <summary>
 	/// Last-chance enforcement after the original Description getter returns: sets the
@@ -64,7 +82,7 @@ public static class RevertPatches
 			{
 				if (IsDecimalFromIntCtor(codes[j]) && j > 0 && IsIntConstant(codes[j - 1]))
 				{
-					codes[j - 1] = new CodeInstruction(OpCodes.Ldc_I4, ModEntry.RevertedMaxHp);
+					codes[j - 1] = WithReplacedConstant(codes[j - 1], ModEntry.RevertedMaxHp);
 					patched++;
 					break;
 				}
@@ -113,7 +131,7 @@ public static class RevertPatches
 
 				if (j > 0 && IsIntConstant(codes[j - 1]))
 				{
-					codes[j - 1] = new CodeInstruction(OpCodes.Ldc_I4, ModEntry.RevertedMaxHp);
+					codes[j - 1] = WithReplacedConstant(codes[j - 1], ModEntry.RevertedMaxHp);
 					patched++;
 				}
 				break;
@@ -172,6 +190,126 @@ public static class RevertPatches
 		return true;
 	}
 
+	/// <summary>
+	/// Rewrites the static "Cook" keyword hover tip / Compendium entry
+	/// (static_hover_tips:COOK.description), which hard-codes the Max HP number instead of
+	/// using the {MaxHp} placeholder used by the Rest Site option description.
+	/// </summary>
+	public static void LocRawTextPostfix(LocTable __instance, string key, ref string __result)
+	{
+		if (__result == null || key != CookTipKey)
+		{
+			return;
+		}
+
+		try
+		{
+			string? tableName = TableNameField?.GetValue(__instance) as string;
+			if (tableName != null && tableName != StaticHoverTipsTable)
+			{
+				return;
+			}
+
+			string rewritten = RewriteCookTip(__result);
+			if (rewritten != __result)
+			{
+				__result = rewritten;
+				if (!_tipVerified)
+				{
+					_tipVerified = true;
+					Log.Info($"[MeatCleaverRevert] Cook hover tip text patched: 5 -> {ModEntry.RevertedMaxHp}.", 2);
+				}
+			}
+		}
+		catch (Exception ex)
+		{
+			Log.Warn($"[MeatCleaverRevert] Cook hover tip patch skipped: {ex.GetType().Name}: {ex.Message}", 2);
+		}
+	}
+
+	internal static string RewriteCookTip(string text)
+	{
+		if (text.Contains("[green]5[/green]", StringComparison.Ordinal))
+		{
+			return text.Replace("[green]5[/green]", $"[green]{ModEntry.RevertedMaxHp}[/green]", StringComparison.Ordinal);
+		}
+
+		// Some locales (ara, ind) already ship the reverted number; anything else that
+		// still carries a standalone "5" is the Max HP amount (the card count is always 2).
+		if (!text.Contains("9", StringComparison.Ordinal))
+		{
+			return Regex.Replace(text, @"(?<![0-9])5(?![0-9])", ModEntry.RevertedMaxHp.ToString());
+		}
+
+		return text;
+	}
+
+	/// <summary>
+	/// Observes a Cook selection and records the real Max HP delta once, so the game log
+	/// proves the reverted value is what actually reached the creature.
+	/// </summary>
+	public static void OnSelectPrefix(CookRestSiteOption __instance, ref int __state)
+	{
+		__state = -1;
+		try
+		{
+			__state = GetMaxHp(__instance);
+		}
+		catch
+		{
+			__state = -1;
+		}
+	}
+
+	public static void OnSelectPostfix(CookRestSiteOption __instance, Task<bool> __result, int __state)
+	{
+		if (__result == null || __state < 0 || _cookRuntimeVerified)
+		{
+			return;
+		}
+
+		__result.ContinueWith(task =>
+		{
+			try
+			{
+				if (task.Status != TaskStatus.RanToCompletion || !task.Result)
+				{
+					return;
+				}
+
+				int delta = GetMaxHp(__instance) - __state;
+				if (delta == ModEntry.RevertedMaxHp)
+				{
+					_cookRuntimeVerified = true;
+					Log.Info($"[MeatCleaverRevert] Cook verified at runtime: Max HP {__state} -> {__state + delta} (+{delta}).", 2);
+				}
+				else if (delta > 0)
+				{
+					_cookRuntimeVerified = true;
+					Log.Warn($"[MeatCleaverRevert] Cook gained +{delta} Max HP instead of +{ModEntry.RevertedMaxHp}.", 2);
+				}
+			}
+			catch
+			{
+				// Diagnostics only; never interfere with the Cook flow.
+			}
+		});
+	}
+
+	private static int GetMaxHp(CookRestSiteOption option)
+	{
+		Player? owner = OwnerProperty?.GetValue(option) as Player;
+		return owner?.Creature?.MaxHp ?? -1;
+	}
+
+	private static CodeInstruction WithReplacedConstant(CodeInstruction original, int value)
+	{
+		CodeInstruction replacement = new CodeInstruction(OpCodes.Ldc_I4, value);
+		replacement.labels.AddRange(original.labels);
+		replacement.blocks.AddRange(original.blocks);
+		return replacement;
+	}
+
 	private static bool IsIntConstant(CodeInstruction instruction)
 	{
 		OpCode op = instruction.opcode;
@@ -197,6 +335,6 @@ public static class RevertPatches
 
 	internal static string GetStatus()
 	{
-		return $"DescriptionTranspiler={_descriptionTranspilerVerified}, CookTranspiler={_cookTranspilerVerified}, Guard={_guardVerified}";
+		return $"DescriptionTranspiler={_descriptionTranspilerVerified}, CookTranspiler={_cookTranspilerVerified}, Guard={_guardVerified}, TipText={_tipVerified}, CookRuntime={_cookRuntimeVerified}";
 	}
 }
