@@ -35,7 +35,7 @@ Each layer is installed independently with try/catch; a failure in one layer log
 
 ### Steam Workshop (recommended)
 
-Subscribe to the Steam Workshop item and enable **Meat Cleaver Revert** in the in-game Mod Manager.
+Subscribe to [Meat Cleaver Revert on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3867056060) and enable it in the in-game Mod Manager.
 
 ### Manual
 

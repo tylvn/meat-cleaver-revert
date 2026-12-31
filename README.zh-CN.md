@@ -35,7 +35,7 @@
 
 ### Steam 创意工坊（推荐）
 
-订阅创意工坊物品，并在游戏内 Mod 管理器中启用 **Meat Cleaver Revert**。
+订阅 [Steam 创意工坊的 Meat Cleaver Revert](https://steamcommunity.com/sharedfiles/filedetails/?id=3867056060)，并在游戏内 Mod 管理器中启用。
 
 ### 手动安装
 
