@@ -1,0 +1,6 @@
+bin/
+obj/
+.build_tools/
+*.user
+*.suo
+.vs/
